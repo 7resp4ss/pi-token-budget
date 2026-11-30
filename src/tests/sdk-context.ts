@@ -142,8 +142,81 @@ try {
 	assert.deepEqual(restricted.session.getActiveToolNames(), ["get_context_remaining"], "extension must not expand a tool whitelist");
 	await restricted.session.prompt("restricted request");
 	assert.deepEqual(restricted.session.getActiveToolNames(), ["get_context_remaining"]);
+
+	// Headless rollover (pi-subagents children): a fallback prompt enters the
+	// branch, the model saves a checkpoint and then burns one tool call against
+	// the fence. The settle boundary must roll the window and keep the run alive,
+	// so `prompt()` resolves only after the continuation has recovered the note
+	// and finished in w2.
+	{
+		let headlessAPI: ExtensionAPI | undefined;
+		const headlessCompactFailures: unknown[] = [];
+		const headless = await sdk("headless-rollover", [{
+			name: "token-budget",
+			factory: pi => {
+				headlessAPI = pi;
+				pi.on("session_compact_failed", event => { headlessCompactFailures.push(event); });
+				createTokenBudgetExtension({ subagents: { enabled: false } })(pi);
+			},
+		}]);
+		headlessAPI!.sendMessage(
+			{
+				customType: "pi-token-budget:fallback",
+				content: "<context_window_reminder source_context_window_id=\"w1\">checkpoint now</context_window_reminder>",
+				display: false,
+				details: { windowId: "w1", kind: "fallback" },
+			},
+			{ triggerTurn: false, deliverAs: "nextTurn" },
+		);
+
+		const lifecycle: string[] = [];
+		const seenWindows: string[] = [];
+		let providerCalls = 0;
+		const off = headless.session.subscribe(event => {
+			if (event.type === "compaction_start" || event.type === "compaction_end" || event.type === "agent_settled") lifecycle.push(event.type);
+		});
+		headless.session.agent.streamFunction = async (_model, context) => {
+			if (++providerCalls > 8) throw new Error(`headless rollover did not settle: ${JSON.stringify({ seenWindows, lifecycle })}`);
+			const text = JSON.stringify((context as { messages: unknown[] }).messages);
+			const windowId = /Current context window id: (w\d+)/.exec(text)?.[1] ?? "w1";
+			seenWindows.push(windowId);
+			let content: Array<{ type: "text"; text: string } | { type: "toolCall"; id: string; name: string; arguments: Record<string, unknown> }>;
+			if (windowId === "w2" && text.includes("HEADLESS_CHECKPOINT_CANARY")) {
+				content = [{ type: "text", text: "CONTINUED_IN_W2" }];
+			} else if (windowId === "w2") {
+				content = [{ type: "toolCall", id: "recover", name: "notes_read_file", arguments: { path: "/root/notes/checkpoint" } }];
+			} else if (text.includes("Checkpoint already saved; the context window rollover is pending.")) {
+				content = [{ type: "text", text: "WAITING_FOR_ROLLOVER" }];
+			} else {
+				content = [
+					{ type: "toolCall", id: "save", name: "notes_write_file", arguments: { path: "checkpoint", text: "HEADLESS_CHECKPOINT_CANARY" } },
+					{ type: "toolCall", id: "stuck", name: "notes_read_file", arguments: { path: "/root/notes/checkpoint" } },
+				];
+			}
+			const toolUse = content[0]?.type === "toolCall";
+			const message = { role: "assistant", content, usage, api: model.api, model: model.id, provider: model.provider, stopReason: toolUse ? "toolUse" : "stop", timestamp: Date.now() };
+			return { async *[Symbol.asyncIterator]() { yield { type: "done", reason: message.stopReason, message }; }, async result() { return message; } } as never;
+		};
+
+		await headless.session.prompt("HEADLESS_TASK");
+		off();
+		const branch = headless.manager.getBranch();
+		const rollover = branch.find(entry => entry.type === "compaction");
+		assert.ok(rollover && rollover.type === "compaction" && /Current context window id: w2/.test(rollover.summary), `window rolled over to w2: ${JSON.stringify({ seenWindows, lifecycle, providerCalls, entryTypes: branch.map(entry => entry.type) })}`);
+		const stuck = branch.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "stuck");
+		assert.ok(stuck && stuck.type === "message" && stuck.message.role === "toolResult" && stuck.message.isError, "fence blocks the stuck tool call in w1");
+		const recovered = branch.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "recover");
+		assert.match(JSON.stringify(recovered), /HEADLESS_CHECKPOINT_CANARY/, "continuation ran in w2 and recovered the checkpoint");
+		assert.ok(JSON.stringify(headless.session.messages).includes("CONTINUED_IN_W2"), "the model finished its continuation inside the same prompt()");
+		assert.deepEqual(seenWindows, ["w1", "w2", "w2"], "provider saw checkpoint work in w1, then recovery and completion in w2");
+		assert.equal(lifecycle.includes("compaction_start"), false, "the boundary commits the rollover without a native compaction attempt");
+		assert.deepEqual(lifecycle, ["agent_settled"], "the child settles only after the w2 continuation");
+		assert.deepEqual(headlessCompactFailures, []);
+		assert.ok(headlessAPI, "child extension started");
+		headless.session.dispose();
+	}
 	parent.session.dispose(); child.session.dispose(); restricted.session.dispose();
-	console.log("SDK context: manual checkpoint rollover, reset notes discovery and recovery, system guidance, real item markers, immutable originals, memory sessions, detached process images, worktree sharing, duplicate loading, and whitelist passed");
+	console.log("SDK context: manual checkpoint rollover, reset notes discovery and recovery, system guidance, real item markers, immutable originals, memory sessions, detached process images, worktree sharing, duplicate loading, whitelist, and headless rollover continuation passed");
 } finally {
 	if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
 	fs.rmSync(temp, { recursive: true, force: true });

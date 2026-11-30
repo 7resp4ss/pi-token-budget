@@ -53,7 +53,7 @@ try {
 		return result.contract.tools;
 	};
 	const pi = { getAllTools: () => [{ name: "subagent", sourceInfo: { path: path.join(fixture, "index.ts") } }] } as unknown as ExtensionAPI;
-	assert.equal(discoverSubagentsAPI(pi), path.join(fixture, "required.mjs"));
+	assert.equal(discoverSubagentsAPI(pi), fs.realpathSync(path.join(fixture, "required.mjs")));
 	const options = { modulePath: entry };
 	const own = await attachSubagents(pi, task, options);
 	assert.ok(own);

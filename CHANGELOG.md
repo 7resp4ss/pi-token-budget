@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Continue headless and pi-subagents runs inside the same Pi run after a token-budget rollover. The Pi 1.6 settle boundary now commits the fresh window and continuation before `prompt()` resolves, instead of leaving an undrained steering message after `agent_settled`.
 - Restore advisory wording for incremental notes in system guidance and new-window bootstraps. Ordinary replies do not require a note write; checkpoint requirements before rollover remain in place.
 
 ## 2.0.2 — 2026-11-06

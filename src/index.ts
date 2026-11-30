@@ -22,7 +22,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { BoundaryResult, ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { loadConfig, reminderThreshold, resolveForModel, type ConfigBundle, type TokenBudgetConfig } from "./config.ts";
 import { CoordinationHost } from "./coordination.ts";
 import { HistoryStore } from "./stores/history-store.ts";
@@ -871,22 +871,7 @@ function installTokenBudget(pi: ExtensionAPI, initialOptions: TokenBudgetOptions
 		const summary = (event.compactionEntry as { summary?: string; timestamp?: string } | undefined)?.summary;
 		if (typeof summary !== "string" || !summary.includes(BOOTSTRAP_MARKER) || !pendingWindow) return;
 		const entryTs = (event.compactionEntry as { timestamp?: string }).timestamp;
-		if (entryTs) lastRolloverTimestamp = new Date(entryTs).getTime() || 0;
-		const previous = state.windowNumber;
-		const previousWindowId = state.currentWindowId;
-		state = commitRollover(state, pendingWindow);
-		pendingWindow = null;
-		rolloverRequested = false;
-		compactionInFlight = false;
-		manualCheckpointRequest = null;
-		checkpointFenceActive = false;
-		checkpointSaved = false;
-		checkpointWriteClaimed = false;
-		persist();
-		// Commit and persist first, then announce readiness, and only then
-		// decide the continuation: the owner (if latched) resumes instead of
-		// the generic continuation message.
-		coordination.publish({ previousWindowId });
+		commitRolloverNow(entryTs);
 		if (continueAfterRollover) {
 			continueAfterRollover = false;
 			if (!coordination.suppressGenericContinuation()) {
@@ -899,8 +884,33 @@ function installTokenBudget(pi: ExtensionAPI, initialOptions: TokenBudgetOptions
 			}
 		}
 		coordination.clearRolloverOwnerLatch();
-		console.log(`pi-token-budget: context window reset ${previous} -> ${state.windowNumber} (id ${state.currentWindowId})`);
 	});
+
+	/**
+	 * Commit the pending window as the session's current window. Shared by the
+	 * native compaction path (`session_compact`) and the settle boundary, which
+	 * commits the rollover as a session draft that pi never reports through
+	 * `session_compact`.
+	 */
+	function commitRolloverNow(entryTs?: string): void {
+		if (entryTs) lastRolloverTimestamp = new Date(entryTs).getTime() || 0;
+		const previous = state.windowNumber;
+		const previousWindowId = state.currentWindowId;
+		state = commitRollover(state, pendingWindow!);
+		pendingWindow = null;
+		rolloverRequested = false;
+		compactionInFlight = false;
+		manualCheckpointRequest = null;
+		checkpointFenceActive = false;
+		checkpointSaved = false;
+		checkpointWriteClaimed = false;
+		persist();
+		// Commit and persist first, then announce readiness, and only then
+		// decide the continuation: the owner (if latched) resumes instead of
+		// the generic continuation message.
+		coordination.publish({ previousWindowId });
+		console.log(`pi-token-budget: context window reset ${previous} -> ${state.windowNumber} (id ${state.currentWindowId})`);
+	}
 
 	pi.on("session_compact_failed", (event, _ctx) => {
 		if (!bundle.defaults.enabled) return;
@@ -963,13 +973,14 @@ function installTokenBudget(pi: ExtensionAPI, initialOptions: TokenBudgetOptions
 		});
 	}
 
-	pi.on("agent_settled", (event, ctx) => {
-		if (!bundle.defaults.enabled) return;
-		syncHistory(ctx);
-		if (manualCheckpointWait) {
-			manualCheckpointWait.resolve((event as { aborted?: boolean }).aborted === true);
-			return;
-		}
+	/**
+	 * Whether a rollover should happen at the next settle boundary: the model
+	 * or the hard trigger asked for one, and no checkpoint is still outstanding.
+	 * A fallback that never reached the branch is re-sent instead, so the next
+	 * boundary can roll over after the model has actually checkpointed.
+	 */
+	function rolloverReadyForSettle(ctx: ExtensionContext): boolean {
+		if (manualCheckpointWait) return false;
 		if (
 			rolloverRequested &&
 			state.fallbackActive &&
@@ -979,10 +990,66 @@ function installTokenBudget(pi: ExtensionAPI, initialOptions: TokenBudgetOptions
 			// its steer, re-send it here; the next settled boundary will compact
 			// after the fallback has actually entered the branch.
 			sendFallback(ctx);
+			return false;
+		}
+		if (checkpointFenceActive && !checkpointSaved) return false;
+		return rolloverRequested || state.pendingNewContext;
+	}
+
+	// The settle boundary is the only lifecycle point that can keep the run
+	// alive. Committing the rollover here (as a session draft) and requesting
+	// continuation makes pi itself run the continuation inside the same run,
+	// so `prompt()` resolves only after the new window has worked. A rollover
+	// kicked off from `agent_settled` through `ctx.compact()` instead left the
+	// continuation as a queued steer that nothing drained in headless sessions
+	// (pi-subagents children), which then settled as failed with zero turns in
+	// the new window.
+	pi.on("agent_before_settle", (event, ctx) => {
+		if (!bundle.defaults.enabled) return undefined;
+		syncHistory(ctx);
+		if (compactionInFlight || !rolloverReadyForSettle(ctx)) return undefined;
+		const preparation = { tokensBefore: ctx.getContextUsage()?.tokens ?? 0 };
+		const rollover = buildRollover({
+			reason: "threshold",
+			branchEntries: currentBranch(ctx),
+			preparation,
+			signal: new AbortController().signal,
+		});
+		const continueWindow = continueAfterRollover;
+		// The boundary commits the compaction itself, so `session_compact` never
+		// fires for it; advance the window here.
+		commitRolloverNow();
+		const entries: SessionBoundaryDraft[] = [
+			{
+				type: "compaction",
+				summary: rollover.compaction.summary,
+				// Null keeps no preceding entry: a no-summary fresh window.
+				firstKeptEntryId: null,
+			},
+		];
+		if (continueWindow && !coordination.suppressGenericContinuation()) {
+			entries.push({
+				type: "custom_message",
+				customType: CUSTOM_TYPE_CONTINUE,
+				content: continuationMessage(state.windowNumber),
+				display: false,
+			});
+		}
+		coordination.clearRolloverOwnerLatch();
+		const result: BoundaryResult = { entries: [...event.entries, ...entries], continue: true };
+		return result;
+	});
+
+	pi.on("agent_settled", (event, ctx) => {
+		if (!bundle.defaults.enabled) return;
+		syncHistory(ctx);
+		if (manualCheckpointWait) {
+			manualCheckpointWait.resolve((event as { aborted?: boolean }).aborted === true);
 			return;
 		}
-		if (checkpointFenceActive && !checkpointSaved) return;
-		if (rolloverRequested || state.pendingNewContext) startDeferredRollover(ctx);
+		// Hosts without `agent_before_settle` (pi < 1.6) still roll over here.
+		if (!rolloverReadyForSettle(ctx)) return;
+		startDeferredRollover(ctx);
 	});
 
 	// Once a checkpoint request enters the branch, isolate the model at that

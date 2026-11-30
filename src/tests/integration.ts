@@ -12,6 +12,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import tokenBudgetExtension from "../index.ts";
 import { TOOL_SPECS } from "../tools/specs.ts";
 import {
+	COORD_CHANNEL_CLAIM,
 	COORD_CHANNEL_STATE,
 	isCoordinationState,
 	type TokenBudgetCoordinationState,
@@ -51,6 +52,11 @@ interface CompactResult {
 interface CompactCallbacks {
 	onComplete?(): void;
 	onError?(error: Error): void;
+}
+
+interface BoundaryResultView {
+	entries?: unknown[];
+	continue?: boolean;
 }
 
 function createHarness(sessionId = `itest-${Math.random().toString(16).slice(2)}`, initialBranch: unknown[] = []) {
@@ -239,8 +245,28 @@ function createHarness(sessionId = `itest-${Math.random().toString(16).slice(2)}
 			if (!native) assert.ok(request, "expected a pending ctx.compact request");
 			request?.onError?.(new Error(errorMessage));
 		},
+		/** Fire the settle boundary the way pi 1.6 does before `agent_settled`. */
+		settleBoundary(): BoundaryResultView & { before: { entries: unknown[]; continue: boolean } } {
+			const before = { entries: [{ type: "custom", customType: "earlier-entry", data: { kept: true } }], continue: false };
+			const handler = handlers.get("agent_before_settle");
+			assert.ok(handler, "extension must register agent_before_settle");
+			const result = handler({ type: "agent_before_settle", ...before, context: { canContinue: true }, outcome: "completed" } as never, harness.ctx) as BoundaryResultView;
+			assert.ok(!(result instanceof Promise), "agent_before_settle handler must be synchronous");
+			return result === undefined ? { entries: before.entries, continue: false, before } : { ...result, before };
+		},
 		cleanup() {
 			fs.rmSync(dir, { recursive: true, force: true });
+		},
+		/** Claim continuation ownership for this session through the public bus channel. */
+		claim(ownerId: string): void {
+			let accepted: boolean | undefined;
+			events.emit(COORD_CHANNEL_CLAIM, {
+				sessionId,
+				ownerId,
+				source: "test-client",
+				respond(result: { accepted: boolean }) { accepted = result.accepted; },
+			});
+			assert.equal(accepted, true, "claim must be accepted");
 		},
 	};
 
@@ -489,6 +515,105 @@ process.env.PI_TOKEN_BUDGET_HARD_ROLLOVER_TOKENS = "180000";
 	assert.ok(compacted.compaction);
 	h.commit(compacted.compaction!);
 	assert.equal(h.fire("tool_call", { type: "tool_call", toolCallId: "post", toolName: "bash", input: {} }), undefined);
+	h.cleanup();
+}
+
+// Headless continuation (pi-subagents children): after the fallback checkpoint
+// is saved and the model burns its remaining tool calls against the fence, the
+// run ends. The settle boundary must commit the rollover as a session draft and
+// request continuation, so pi's own run loop drains the continuation inside the
+// same `prompt()`. Nothing may be left as a queued steer, and the fire-and-forget
+// `agent_settled` rollover must stay idle so the window cannot roll twice.
+{
+	const h = createHarness("settle-boundary-continuation");
+	h.setUsage(181_000, 200_000);
+	h.setIdle(false);
+	h.fire("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+	const fallback = h.consumeSteer();
+	h.fire("message_end", {
+		type: "message_end",
+		message: { role: "custom", customType: fallback.customType, content: fallback.content, details: fallback.details },
+	});
+	const notesTool = h.tools.get("notes_write_file")!;
+	assert.equal(h.fire("tool_call", { type: "tool_call", toolCallId: "save", toolName: "notes_write_file", input: { path: "checkpoint.md", text: "state" } }), undefined);
+	await notesTool.execute("save", { path: "checkpoint.md", text: "state" }, undefined, undefined, h.ctx);
+	// The model ignores the fence and keeps calling tools; every call is blocked.
+	const blocked = h.fire("tool_call", { type: "tool_call", toolCallId: "stuck", toolName: "notes_read_file", input: { path: "checkpoint.md" } }) as Record<string, unknown>;
+	assert.equal(blocked.terminate, true);
+
+	// Before the checkpoint is saved the boundary must stay passive.
+	const early = createHarness("settle-boundary-waits");
+	early.setUsage(181_000, 200_000);
+	early.setIdle(false);
+	early.fire("message_end", { type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+	const earlyFallback = early.consumeSteer();
+	early.fire("message_end", { type: "message_end", message: { role: "custom", customType: earlyFallback.customType, content: earlyFallback.content, details: earlyFallback.details } });
+	assert.equal(early.settleBoundary().continue, false, "boundary must wait for the checkpoint");
+	assert.equal(early.compactCalls, 0);
+	early.cleanup();
+
+	const boundary = h.settleBoundary();
+	assert.equal(boundary.continue, true, "boundary must request the continuation");
+	assert.deepEqual(boundary.before.entries.map((entry) => (entry as { customType?: string }).customType ?? (entry as { type: string }).type), ["earlier-entry"], "earlier handler entries are preserved");
+	const drafts = boundary.entries as Array<Record<string, unknown>>;
+	assert.equal(drafts.length, 3);
+	assert.equal(drafts[0]!.type, "custom");
+	assert.equal(drafts[1]!.type, "compaction");
+	assert.equal(drafts[1]!.firstKeptEntryId, null, "no-summary rollover keeps nothing");
+	assert.match(String(drafts[1]!.summary), /<context_window_reset\/>/);
+	assert.match(String(drafts[1]!.summary), /Current context window id: w2/);
+	assert.equal(drafts[2]!.type, "custom_message");
+	assert.equal(drafts[2]!.customType, CUSTOM_TYPE_CONTINUE);
+	assert.equal(drafts[2]!.display, false);
+	assert.equal(h.steering.length, 0, "continuation is not an orphaned steer");
+	assert.equal(h.followUps.length, 0);
+	assert.equal(h.triggeredTurns.length, 0, "continuation is not a detached triggerTurn");
+	assert.equal(h.compactCalls, 0, "boundary commits the rollover itself");
+	assert.equal(h.coordinationStates.at(-1)?.windowId, "w2");
+	assert.equal(h.coordinationStates.at(-1)?.phase, "ready");
+	assert.equal(h.fire("tool_call", { type: "tool_call", toolCallId: "post", toolName: "bash", input: {} }), undefined, "fence is released in the new window");
+
+	// pi then runs the continuation and, when it ends, settles. The settled path
+	// must not roll the window a second time.
+	h.setIdle(true);
+	h.fire("agent_settled", { type: "agent_settled" });
+	assert.equal(h.compactCalls, 0, "a rollover committed at the boundary must not compact again at settle");
+	const again = h.settleBoundary();
+	assert.equal(again.continue, false, "no pending rollover means no continuation");
+	assert.deepEqual(again.entries, again.before.entries);
+	h.cleanup();
+}
+
+// The same boundary path serves model-requested new_context.
+{
+	const h = createHarness("settle-boundary-new-context");
+	h.setIdle(false);
+	await h.tools.get("new_context")!.execute("nc", {}, undefined, undefined, h.ctx);
+	const boundary = h.settleBoundary();
+	assert.equal(boundary.continue, true);
+	const drafts = boundary.entries as Array<Record<string, unknown>>;
+	assert.equal(drafts[1]!.type, "compaction");
+	assert.equal(drafts[2]!.customType, CUSTOM_TYPE_CONTINUE);
+	assert.equal(h.compactCalls, 0);
+	h.setIdle(true);
+	h.fire("agent_settled", { type: "agent_settled" });
+	assert.equal(h.compactCalls, 0);
+	h.cleanup();
+}
+
+// A rollover owner (reframe) suppresses the generic continuation at the
+// boundary exactly as it does on the native path.
+{
+	const h = createHarness("settle-boundary-owner");
+	h.setIdle(false);
+	h.claim("owner-1");
+	await h.tools.get("new_context")!.execute("nc", {}, undefined, undefined, h.ctx);
+	const boundary = h.settleBoundary();
+	assert.equal(boundary.continue, true, "the run still continues; the owner drives it");
+	const drafts = boundary.entries as Array<Record<string, unknown>>;
+	assert.equal(drafts.length, 2);
+	assert.equal(drafts.some((draft) => draft.customType === CUSTOM_TYPE_CONTINUE), false);
+	assert.equal(h.coordinationStates.at(-1)?.continuationOwner, "owner-1", "owner survives the rollover");
 	h.cleanup();
 }
 

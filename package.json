@@ -1,6 +1,6 @@
 {
 	"name": "pi-token-budget",
-	"version": "2.0.2",
+	"version": "2.0.4",
 	"description": "No-summary context-window rollover for Pi with durable notes checkpoints, history recovery, and a checkpoint tool-call fence.",
 	"type": "module",
 	"license": "MIT",
@@ -66,8 +66,8 @@
 		"typebox": "*"
 	},
 	"devDependencies": {
-		"@earendil-works/pi-agent-core": "0.84.4",
-		"@earendil-works/pi-coding-agent": "0.84.4",
+		"@earendil-works/pi-agent-core": "1.6.0",
+		"@earendil-works/pi-coding-agent": "1.6.0",
 		"@types/node": "22.19.19",
 		"typebox": "1.3.7",
 		"typescript": "5.9.3"
